@@ -5,10 +5,12 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
+from sqlalchemy import update
+
 from app.api.deps import DBSession, PrincipalDep, RequirePermission
 from app.api.v1.schemas import PaginatedResponse
 from app.core.security import generate_token_secret, hash_password_async, generate_device_code
-from app.models import Device, Permission, Role, User, UserRole, RolePermission
+from app.models import Device, FilamentRating, OAuthIdentity, Permission, Role, User, UserApiKey, UserPermission, UserRole, UserSession, RolePermission, SpoolEvent
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -279,6 +281,146 @@ async def delete_user(
     # 4. Soft delete
     user.deleted_at = datetime.utcnow()
     await db.commit()
+
+
+class MergeUserRequest(BaseModel):
+    source_user_id: int
+
+
+@router.post("/users/{user_id}/merge", response_model=UserDetailResponse)
+async def merge_users(
+    user_id: int,
+    data: MergeUserRequest,
+    db: DBSession,
+    principal = RequirePermission("admin:users_manage"),
+):
+    """Merge source user into target user.
+
+    All data (sessions, API keys, OAuth identities, spool events, filament ratings,
+    and roles) is transferred from the source user to the target user. The source
+    user is then soft-deleted.
+    """
+    if user_id == data.source_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "bad_request", "message": "Cannot merge a user with themselves"},
+        )
+
+    # Load target user
+    target_result = await db.execute(
+        select(User).where(User.id == user_id, User.deleted_at.is_(None))
+    )
+    target_user = target_result.scalar_one_or_none()
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "not_found", "message": "Target user not found"},
+        )
+
+    # Load source user
+    source_result = await db.execute(
+        select(User).where(User.id == data.source_user_id, User.deleted_at.is_(None))
+    )
+    source_user = source_result.scalar_one_or_none()
+    if not source_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "not_found", "message": "Source user not found"},
+        )
+
+    # Prevent merging the last superadmin
+    if source_user.is_superadmin:
+        count_res = await db.execute(
+            select(func.count())
+            .select_from(User)
+            .where(User.is_superadmin.is_(True))
+            .where(User.deleted_at.is_(None))
+        )
+        superadmin_count = count_res.scalar() or 0
+        if superadmin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "bad_request", "message": "Cannot merge the last superuser"},
+            )
+
+    # Transfer sessions
+    await db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == data.source_user_id)
+        .values(user_id=user_id)
+    )
+
+    # Transfer API keys
+    await db.execute(
+        update(UserApiKey)
+        .where(UserApiKey.user_id == data.source_user_id)
+        .values(user_id=user_id)
+    )
+
+    # Transfer OAuth identities
+    await db.execute(
+        update(OAuthIdentity)
+        .where(OAuthIdentity.user_id == data.source_user_id)
+        .values(user_id=user_id)
+    )
+
+    # Transfer spool events (nullable user_id)
+    await db.execute(
+        update(SpoolEvent)
+        .where(SpoolEvent.user_id == data.source_user_id)
+        .values(user_id=user_id)
+    )
+
+    # Transfer filament ratings, skipping those where target already has a rating
+    # for the same filament (keep target's rating, discard source's duplicate)
+    target_rated_result = await db.execute(
+        select(FilamentRating.filament_id).where(FilamentRating.user_id == user_id)
+    )
+    target_rated_ids = {row[0] for row in target_rated_result.fetchall()}
+
+    source_ratings_result = await db.execute(
+        select(FilamentRating).where(FilamentRating.user_id == data.source_user_id)
+    )
+    source_ratings = source_ratings_result.scalars().all()
+
+    for rating in source_ratings:
+        if rating.filament_id in target_rated_ids:
+            await db.delete(rating)
+        else:
+            rating.user_id = user_id
+
+    # Merge roles: add source roles that the target doesn't already have
+    target_roles_result = await db.execute(
+        select(UserRole.role_id).where(UserRole.user_id == user_id)
+    )
+    target_role_ids = {row[0] for row in target_roles_result.fetchall()}
+
+    source_roles_result = await db.execute(
+        select(UserRole).where(UserRole.user_id == data.source_user_id)
+    )
+    source_role_rows = source_roles_result.scalars().all()
+
+    for user_role in source_role_rows:
+        if user_role.role_id not in target_role_ids:
+            db.add(UserRole(user_id=user_id, role_id=user_role.role_id))
+        await db.delete(user_role)
+
+    # Soft-delete source user
+    source_user.deleted_at = datetime.utcnow()
+    await db.commit()
+
+    # Return updated target user with roles
+    updated_result = await db.execute(
+        select(User)
+        .where(User.id == user_id)
+        .options(selectinload(User.roles))
+    )
+    updated_user = updated_result.scalar_one()
+
+    return UserDetailResponse(
+        **{k: getattr(updated_user, k) for k in UserResponse.model_fields},
+        roles=[r.key for r in updated_user.roles],
+    )
 
 
 @router.put("/users/{user_id}/roles")

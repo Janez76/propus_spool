@@ -121,9 +121,7 @@
     "ofInitial": "of",
     "activeSpools": "active spools",
     "colorDistribution": "Color Distribution",
-    "recentActivity": "Recent Activity",
-    "printerOverview": "Printers",
-    "noRecentActivity": "No recent activity"
+    "printerOverview": "Printers"
   },
   "settings": {
     "title": "Settings",
@@ -506,7 +504,16 @@
     "killswitchConfirm2": "This will permanently delete ALL data. Are you really sure?",
     "killswitchExecuting": "Deleting...",
     "killswitchSuccess": "{count} rows deleted successfully.",
-    "killswitchFailed": "Failed to execute killswitch"
+    "killswitchFailed": "Failed to execute killswitch",
+    "mergeUser": "Merge",
+    "mergeUserTitle": "Merge User",
+    "mergeUserDesc": "Merge this user into another user. All sessions, API keys, roles, spool events, and filament ratings will be transferred to the target user. The source user will be deleted.",
+    "mergeIntoUser": "Merge into User",
+    "mergeSourceLabel": "Source (will be deleted):",
+    "mergeTargetLabel": "Target (will be kept):",
+    "mergeConfirm": "Are you sure you want to merge user \"{source}\" into \"{target}\"? This cannot be undone.",
+    "mergeSuccess": "Users merged successfully",
+    "mergeFailed": "Failed to merge users"
   },
   "spoolman": {
     "title": "Spoolman Import",

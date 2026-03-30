@@ -72,7 +72,29 @@ import Layout from '../../layouts/Layout.astro'
       </form>
     </div>
   </div>
-  
+
+  <div id="merge-modal-container" class="fm-modal-overlay">
+    <div class="fm-card" style="width: 100%; max-width: 26rem; margin: 0 1rem; padding: 24px;">
+      <h3 style="font-size: 1.15rem; font-weight: 600; margin-bottom: 8px;" data-i18n="admin.mergeUserTitle">Merge User</h3>
+      <p style="font-size: 0.875rem; color: var(--text-muted); margin-bottom: 16px;" data-i18n="admin.mergeUserDesc">All data will be transferred to the target user and the source user will be deleted.</p>
+      <form id="merge-form" style="display: flex; flex-direction: column; gap: 16px;">
+        <div>
+          <label class="fm-label" data-i18n="admin.mergeSourceLabel">Source (will be deleted):</label>
+          <div id="merge-source-email" style="font-size: 0.875rem; color: var(--text); padding: 8px 12px; background: var(--bg-soft); border-radius: 6px;"></div>
+        </div>
+        <div>
+          <label for="merge-target-select" class="fm-label" data-i18n="admin.mergeTargetLabel">Target (will be kept):</label>
+          <select id="merge-target-select" class="fm-input"></select>
+        </div>
+        <div id="merge-modal-error" class="fm-alert-error hidden"></div>
+        <div style="display: flex; gap: 12px;">
+          <button type="submit" id="merge-submit" class="fm-btn fm-btn-primary" data-i18n="admin.mergeIntoUser">Merge into User</button>
+          <button type="button" id="merge-cancel" class="fm-btn fm-btn-outline" data-i18n="common.cancel">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script>
     import { t, initI18n } from '../../lib/i18n'
     await initI18n()
@@ -136,6 +158,7 @@ import Layout from '../../layouts/Layout.astro'
             <button data-id="${u.id}" class="btn-edit" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('common.edit')}</button>
             <button data-id="${u.id}" class="btn-reset" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('admin.resetPw')}</button>
             ${currentUser && currentUser.id !== u.id ? `
+              <button data-id="${u.id}" data-email="${escapeHtml(u.email)}" class="btn-merge" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('admin.mergeUser')}</button>
               <button data-id="${u.id}" class="btn-delete" style="color: var(--error-text); background: none; border: none; cursor: pointer;">${t('common.delete')}</button>
             ` : ''}
           </td>
@@ -197,6 +220,14 @@ import Layout from '../../layouts/Layout.astro'
           }
         })
       })
+
+      document.querySelectorAll('.btn-merge').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          const id = parseInt((e.currentTarget as HTMLButtonElement).dataset.id!)
+          const email = (e.currentTarget as HTMLButtonElement).dataset.email!
+          openMergeModal(id, email)
+        })
+      })
     }
     
     function renderRoleCheckboxes(selectedRoles: string[] = []) {
@@ -207,6 +238,30 @@ import Layout from '../../layouts/Layout.astro'
           <span style="font-size: 0.875rem; color: var(--text);">${r.name}</span>
         </label>
       `).join('')
+    }
+
+    function openMergeModal(sourceId: number, sourceEmail: string) {
+      const container = document.getElementById('merge-modal-container')!
+      const sourceLabel = document.getElementById('merge-source-email')!
+      const targetSelect = document.getElementById('merge-target-select') as HTMLSelectElement
+      const error = document.getElementById('merge-modal-error')!
+
+      sourceLabel.textContent = sourceEmail
+      error.classList.add('hidden')
+
+      // Populate target user dropdown (all users except the source)
+      const otherUsers = users.filter(u => u.id !== sourceId)
+      targetSelect.innerHTML = otherUsers.map(u =>
+        `<option value="${u.id}">${escapeHtml(u.email)}${u.display_name ? ` (${escapeHtml(u.display_name)})` : ''}</option>`
+      ).join('')
+
+      container.dataset.sourceId = String(sourceId)
+      container.dataset.sourceEmail = sourceEmail
+      container.classList.add('open')
+    }
+
+    function closeMergeModal() {
+      document.getElementById('merge-modal-container')!.classList.remove('open')
     }
     
     async function openModal(id: number | null = null) {
@@ -331,6 +386,57 @@ import Layout from '../../layouts/Layout.astro'
       }
     })
     
+    document.getElementById('merge-modal-container')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) closeMergeModal()
+    })
+
+    document.getElementById('merge-cancel')?.addEventListener('click', closeMergeModal)
+
+    document.getElementById('merge-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      const container = document.getElementById('merge-modal-container')!
+      const sourceId = parseInt(container.dataset.sourceId!)
+      const sourceEmail = container.dataset.sourceEmail!
+      const targetSelect = document.getElementById('merge-target-select') as HTMLSelectElement
+      const targetId = parseInt(targetSelect.value)
+      const targetEmail = targetSelect.options[targetSelect.selectedIndex]?.text || String(targetId)
+      const error = document.getElementById('merge-modal-error') as HTMLDivElement
+      const submitBtn = document.getElementById('merge-submit') as HTMLButtonElement
+
+      const confirmMsg = t('admin.mergeConfirm')
+        .replace('{source}', sourceEmail)
+        .replace('{target}', targetEmail)
+
+      if (!(await (window as any).__fmConfirm(confirmMsg))) return
+
+      error.classList.add('hidden')
+      submitBtn.disabled = true
+      submitBtn.textContent = t('common.saving')
+
+      try {
+        const response = await fetch(`/api/v1/admin/users/${targetId}/merge`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+          credentials: 'include',
+          body: JSON.stringify({ source_user_id: sourceId }),
+        })
+
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.detail?.message || t('admin.mergeFailed'))
+        }
+
+        closeMergeModal()
+        loadData()
+      } catch (err: any) {
+        error.textContent = err.message
+        error.classList.remove('hidden')
+      } finally {
+        submitBtn.disabled = false
+        submitBtn.textContent = t('admin.mergeIntoUser')
+      }
+    })
+
     loadData()
   </script>
 </Layout>
