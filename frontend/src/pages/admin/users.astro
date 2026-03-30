@@ -37,6 +37,26 @@ import Layout from '../../layouts/Layout.astro'
     </table>
   </div>
   
+  <!-- Merge Modal -->
+  <div id="merge-modal-container" class="fm-modal-overlay">
+    <div class="fm-card" style="width: 100%; max-width: 28rem; margin: 0 1rem; padding: 24px;">
+      <h3 style="font-size: 1.15rem; font-weight: 600; margin-bottom: 8px;" data-i18n="admin.mergeUserTitle">Merge Users</h3>
+      <p id="merge-modal-desc" style="font-size: 0.875rem; color: var(--text-muted); margin-bottom: 16px;"></p>
+      <div style="display: flex; flex-direction: column; gap: 16px;">
+        <div>
+          <label for="merge-source-select" class="fm-label" data-i18n="admin.mergeUserSource">Source User</label>
+          <select id="merge-source-select" class="fm-input"></select>
+          <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;" data-i18n="admin.mergeUserSourceHint">This user will be deactivated after merging</p>
+        </div>
+        <div id="merge-modal-error" class="fm-alert-error hidden"></div>
+        <div style="display: flex; gap: 12px;">
+          <button id="merge-modal-submit" class="fm-btn fm-btn-primary" data-i18n="admin.mergeUser">Merge</button>
+          <button id="merge-modal-cancel" class="fm-btn fm-btn-outline" data-i18n="common.cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="modal-container" class="fm-modal-overlay">
     <div class="fm-card" style="width: 100%; max-width: 28rem; margin: 0 1rem; padding: 24px; max-height: 90vh; overflow-y: auto;">
       <h3 id="modal-title" style="font-size: 1.15rem; font-weight: 600; margin-bottom: 16px;" data-i18n="admin.addUser">Add User</h3>
@@ -136,6 +156,7 @@ import Layout from '../../layouts/Layout.astro'
             <button data-id="${u.id}" class="btn-edit" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('common.edit')}</button>
             <button data-id="${u.id}" class="btn-reset" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('admin.resetPw')}</button>
             ${currentUser && currentUser.id !== u.id ? `
+              <button data-id="${u.id}" data-email="${escapeHtml(u.email)}" class="btn-merge" style="color: var(--accent); background: none; border: none; cursor: pointer; margin-right: 12px;">${t('admin.mergeUser')}</button>
               <button data-id="${u.id}" class="btn-delete" style="color: var(--error-text); background: none; border: none; cursor: pointer;">${t('common.delete')}</button>
             ` : ''}
           </td>
@@ -197,6 +218,13 @@ import Layout from '../../layouts/Layout.astro'
           }
         })
       })
+
+      document.querySelectorAll('.btn-merge').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          const target = e.currentTarget as HTMLButtonElement
+          openMergeModal(parseInt(target.dataset.id!), target.dataset.email!)
+        })
+      })
     }
     
     function renderRoleCheckboxes(selectedRoles: string[] = []) {
@@ -254,6 +282,82 @@ import Layout from '../../layouts/Layout.astro'
     function closeModal() {
       document.getElementById('modal-container')!.classList.remove('open')
     }
+
+    let mergeTargetId: number | null = null
+    let mergeTargetEmail: string = ''
+
+    function openMergeModal(targetId: number, targetEmail: string) {
+      mergeTargetId = targetId
+      mergeTargetEmail = targetEmail
+
+      const desc = document.getElementById('merge-modal-desc')!
+      const descTemplate = t('admin.mergeUserDesc')
+      desc.textContent = descTemplate.replace('{target}', targetEmail)
+
+      const select = document.getElementById('merge-source-select') as HTMLSelectElement
+      const otherUsers = users.filter(u => u.id !== targetId && u.deleted_at == null)
+      select.innerHTML = otherUsers.map(u =>
+        `<option value="${u.id}">${escapeHtml(u.email)}${u.display_name ? ' (' + escapeHtml(u.display_name) + ')' : ''}</option>`
+      ).join('')
+
+      const error = document.getElementById('merge-modal-error')!
+      error.classList.add('hidden')
+
+      document.getElementById('merge-modal-container')!.classList.add('open')
+    }
+
+    function closeMergeModal() {
+      document.getElementById('merge-modal-container')!.classList.remove('open')
+      mergeTargetId = null
+      mergeTargetEmail = ''
+    }
+
+    document.getElementById('merge-modal-cancel')?.addEventListener('click', closeMergeModal)
+    document.getElementById('merge-modal-container')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) closeMergeModal()
+    })
+
+    document.getElementById('merge-modal-submit')?.addEventListener('click', async () => {
+      if (!mergeTargetId) return
+
+      const select = document.getElementById('merge-source-select') as HTMLSelectElement
+      const sourceId = parseInt(select.value)
+      const sourceEmail = select.options[select.selectedIndex]?.text || String(sourceId)
+
+      const confirmMsg = t('admin.mergeUserConfirm')
+        .replace('{source}', sourceEmail)
+        .replace('{target}', mergeTargetEmail)
+
+      if (!(await (window as any).__fmConfirm(confirmMsg))) return
+
+      const error = document.getElementById('merge-modal-error')!
+      const submitBtn = document.getElementById('merge-modal-submit') as HTMLButtonElement
+      error.classList.add('hidden')
+      submitBtn.disabled = true
+
+      try {
+        const response = await fetch(`/api/v1/admin/users/${mergeTargetId}/merge`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+          credentials: 'include',
+          body: JSON.stringify({ source_user_id: sourceId }),
+        })
+
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.detail?.message || t('admin.mergeUserFailed'))
+        }
+
+        closeMergeModal()
+        await (window as any).__fmAlert(t('admin.mergeUserSuccess'))
+        loadData()
+      } catch (err: any) {
+        error.textContent = err.message
+        error.classList.remove('hidden')
+      } finally {
+        submitBtn.disabled = false
+      }
+    })
     
     document.getElementById('btn-new')?.addEventListener('click', () => openModal())
     document.getElementById('modal-cancel')?.addEventListener('click', closeModal)

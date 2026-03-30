@@ -2,13 +2,16 @@ from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update, delete
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DBSession, PrincipalDep, RequirePermission
 from app.api.v1.schemas import PaginatedResponse
 from app.core.security import generate_token_secret, hash_password_async, generate_device_code
 from app.models import Device, Permission, Role, User, UserRole, RolePermission
+from app.models.user import OAuthIdentity, UserApiKey, UserSession
+from app.models.filament import FilamentRating
+from app.models.spool import SpoolEvent
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -311,6 +314,115 @@ async def set_user_roles(
 
     await db.commit()
     return {"message": "Roles updated", "roles": [r.key for r in roles] if role_keys else []}
+
+
+class MergeUsersRequest(BaseModel):
+    source_user_id: int
+
+
+@router.post("/users/{target_user_id}/merge")
+async def merge_users(
+    target_user_id: int,
+    data: MergeUsersRequest,
+    db: DBSession,
+    principal=RequirePermission("admin:users_manage"),
+):
+    """Merge source user into target user.
+
+    All spool events, filament ratings, and OAuth identities are transferred
+    from the source user to the target user. The source user is then soft-deleted.
+    """
+    if target_user_id == data.source_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "bad_request", "message": "Cannot merge a user with themselves"},
+        )
+
+    # Load both users
+    target_result = await db.execute(
+        select(User).where(User.id == target_user_id, User.deleted_at.is_(None))
+    )
+    target_user = target_result.scalar_one_or_none()
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "not_found", "message": "Target user not found"},
+        )
+
+    source_result = await db.execute(
+        select(User).where(User.id == data.source_user_id, User.deleted_at.is_(None))
+    )
+    source_user = source_result.scalar_one_or_none()
+    if not source_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "not_found", "message": "Source user not found"},
+        )
+
+    # 1. Reassign spool events
+    spool_events_result = await db.execute(
+        update(SpoolEvent)
+        .where(SpoolEvent.user_id == data.source_user_id)
+        .values(user_id=target_user_id)
+        .returning(SpoolEvent.id)
+    )
+    transferred_spool_events = len(spool_events_result.fetchall())
+
+    # 2. Reassign filament ratings (skip conflicts – target's rating wins)
+    # Find filament_ids where the target already has a rating
+    target_ratings_result = await db.execute(
+        select(FilamentRating.filament_id).where(FilamentRating.user_id == target_user_id)
+    )
+    target_rated_filament_ids = {row[0] for row in target_ratings_result.fetchall()}
+
+    # Delete source ratings that would conflict with existing target ratings
+    if target_rated_filament_ids:
+        await db.execute(
+            delete(FilamentRating).where(
+                FilamentRating.user_id == data.source_user_id,
+                FilamentRating.filament_id.in_(target_rated_filament_ids),
+            )
+        )
+
+    # Transfer remaining source ratings
+    ratings_result = await db.execute(
+        update(FilamentRating)
+        .where(FilamentRating.user_id == data.source_user_id)
+        .values(user_id=target_user_id)
+        .returning(FilamentRating.id)
+    )
+    transferred_ratings = len(ratings_result.fetchall())
+
+    # 3. Transfer OAuth identities (skip provider/subject conflicts)
+    source_oauth_result = await db.execute(
+        select(OAuthIdentity).where(OAuthIdentity.user_id == data.source_user_id)
+    )
+    source_oauth = source_oauth_result.scalars().all()
+
+    target_oauth_result = await db.execute(
+        select(OAuthIdentity.provider).where(OAuthIdentity.user_id == target_user_id)
+    )
+    target_providers = {row[0] for row in target_oauth_result.fetchall()}
+
+    transferred_oauth = 0
+    for identity in source_oauth:
+        if identity.provider not in target_providers:
+            identity.user_id = target_user_id
+            transferred_oauth += 1
+        # Conflicting identities are left on the source and will be cascade-deleted
+
+    # 4. Soft-delete the source user (cascades sessions, api_keys, oauth_identities)
+    source_user.deleted_at = datetime.utcnow()
+    source_user.is_active = False
+
+    await db.commit()
+
+    return {
+        "message": "Users merged successfully",
+        "transferred_spool_events": transferred_spool_events,
+        "transferred_ratings": transferred_ratings,
+        "transferred_oauth_identities": transferred_oauth,
+    }
 
 
 @router.get("/roles", response_model=list[RoleResponse])
